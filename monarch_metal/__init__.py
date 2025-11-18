@@ -53,6 +53,15 @@ from .butterfly_padded_gated_fp16 import ButterflyPaddedGatedForwardFP16, butter
 from .butterfly_ifft_padded_fp16 import ButterflyIfftPaddedForwardFP16, butterfly_ifft_padded_forward_fp16
 from .butterfly_ifft_padded_gated_fp16 import ButterflyIfftPaddedGatedForwardFP16, butterfly_ifft_padded_gated_forward_fp16
 
+# Butterfly bfloat16 Metal variants
+from .butterfly_forward_bf16_metal import ButterflyForwardBF16Metal, butterfly_forward_bf16_metal
+from .butterfly_gated_forward_bf16_metal import ButterflyGatedForwardBF16Metal, butterfly_gated_forward_bf16_metal
+from .butterfly_ifft_forward_bf16_metal import ButterflyIfftForwardBF16Metal, butterfly_ifft_forward_bf16_metal
+from .butterfly_padded_bf16_metal import ButterflyPaddedForwardBF16Metal, butterfly_padded_forward_bf16_metal
+from .butterfly_padded_gated_bf16_metal import ButterflyPaddedGatedForwardBF16Metal, butterfly_padded_gated_forward_bf16_metal
+from .butterfly_ifft_padded_bf16_metal import ButterflyIfftPaddedForwardBF16Metal, butterfly_ifft_padded_forward_bf16_metal
+from .butterfly_ifft_padded_gated_bf16_metal import ButterflyIfftPaddedGatedForwardBF16Metal, butterfly_ifft_padded_gated_forward_bf16_metal
+
 # Butterfly padded variants
 from .butterfly_padded import ButterflyPaddedForward, butterfly_padded_forward
 from .butterfly_padded_bf16_forward import ButterflyPaddedBf16Forward, butterfly_padded_bf16_forward
@@ -152,5 +161,20 @@ __all__ = [
     'ButterflyIfftPaddedForwardFP16',
     'butterfly_ifft_padded_forward_fp16',
     'ButterflyIfftPaddedGatedForwardFP16',
-    'butterfly_ifft_padded_gated_forward_fp16'
+    'butterfly_ifft_padded_gated_forward_fp16',
+    # Butterfly bfloat16 Metal variants
+    'ButterflyForwardBF16Metal',
+    'butterfly_forward_bf16_metal',
+    'ButterflyGatedForwardBF16Metal',
+    'butterfly_gated_forward_bf16_metal',
+    'ButterflyIfftForwardBF16Metal',
+    'butterfly_ifft_forward_bf16_metal',
+    'ButterflyPaddedForwardBF16Metal',
+    'butterfly_padded_forward_bf16_metal',
+    'ButterflyPaddedGatedForwardBF16Metal',
+    'butterfly_padded_gated_forward_bf16_metal',
+    'ButterflyIfftPaddedForwardBF16Metal',
+    'butterfly_ifft_padded_forward_bf16_metal',
+    'ButterflyIfftPaddedGatedForwardBF16Metal',
+    'butterfly_ifft_padded_gated_forward_bf16_metal'
 ]
