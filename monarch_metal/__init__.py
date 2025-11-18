@@ -46,9 +46,12 @@ from .butterfly_gated_bf16_forward import ButterflyGatedBf16Forward, butterfly_g
 
 # Butterfly float16 variants
 from .butterfly_forward_fp16 import ButterflyForwardFP16, butterfly_forward_fp16
+from .butterfly_gated_forward_fp16 import ButterflyGatedForwardFP16, butterfly_gated_forward_fp16
 from .butterfly_ifft_forward_fp16 import ButterflyIfftForwardFP16, butterfly_ifft_forward_fp16
 from .butterfly_padded_fp16 import ButterflyPaddedForwardFP16, butterfly_padded_forward_fp16
+from .butterfly_padded_gated_fp16 import ButterflyPaddedGatedForwardFP16, butterfly_padded_gated_forward_fp16
 from .butterfly_ifft_padded_fp16 import ButterflyIfftPaddedForwardFP16, butterfly_ifft_padded_forward_fp16
+from .butterfly_ifft_padded_gated_fp16 import ButterflyIfftPaddedGatedForwardFP16, butterfly_ifft_padded_gated_forward_fp16
 
 # Butterfly padded variants
 from .butterfly_padded import ButterflyPaddedForward, butterfly_padded_forward
@@ -138,10 +141,16 @@ __all__ = [
     # Butterfly float16 (FP16) variants
     'ButterflyForwardFP16',
     'butterfly_forward_fp16',
+    'ButterflyGatedForwardFP16',
+    'butterfly_gated_forward_fp16',
     'ButterflyIfftForwardFP16',
     'butterfly_ifft_forward_fp16',
     'ButterflyPaddedForwardFP16',
     'butterfly_padded_forward_fp16',
+    'ButterflyPaddedGatedForwardFP16',
+    'butterfly_padded_gated_forward_fp16',
     'ButterflyIfftPaddedForwardFP16',
-    'butterfly_ifft_padded_forward_fp16'
+    'butterfly_ifft_padded_forward_fp16',
+    'ButterflyIfftPaddedGatedForwardFP16',
+    'butterfly_ifft_padded_gated_forward_fp16'
 ]
