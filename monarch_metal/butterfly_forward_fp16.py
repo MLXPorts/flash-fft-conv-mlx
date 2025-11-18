@@ -1,0 +1,253 @@
+"""
+Butterfly FFT forward pass - MLX Metal implementation with float16 precision.
+
+This version matches CUDA precision exactly:
+- Real values: half (float16)
+- Complex values: complex_half_t (2 x float16 = 4 bytes)
+
+Translates csrc/flashfftconv/butterfly/butterfly_cuda.cu to Metal.
+Uses stream chaining to avoid threadgroup memory limits (32KB max).
+
+Phases:
+1. Matrix multiply: d_f * x → acc
+2. Element-wise complex multiply: acc * twiddles → out
+"""
+
+import mlx.core as mx
+import mlx.nn as nn
+
+# Metal kernel header with complex_half_t definition
+_HEADER = """#include <metal_stdlib>
+using namespace metal;
+
+// Complex half-precision type matching CUDA's complex_half_t
+struct complex_half_t {
+    half real;
+    half imag;
+
+    complex_half_t() : real(0.0h), imag(0.0h) {}
+    complex_half_t(half r, half i) : real(r), imag(i) {}
+};
+"""
+
+# Phase 1: Complex matrix multiply (d_f * x)
+_SRC_MATMUL = r"""
+// params: [B, H, N, L, t_step]
+uint B = params[0];
+uint H = params[1];
+uint N = params[2];
+uint L = params[3];
+uint t_step = params[4];
+
+uint tid = thread_position_in_grid.x;
+uint batch_offset = tid / (N * N);
+uint local_idx = tid % (N * N);
+uint row = local_idx / N;
+uint col = local_idx % N;
+
+if (batch_offset >= B * H) return;
+
+uint b = batch_offset / H;
+uint h = batch_offset % H;
+
+// Input offset for this time step
+uint x_offset = (b * H * N * L) + (h * N * L) + (t_step * N) + col;
+
+// Accumulate: sum_k(d_f[row,k] * x[k,col])
+complex_half_t sum = complex_half_t(0.0h, 0.0h);
+
+for (uint k = 0; k < N; k++) {
+    // d_f is stored as [N*N, 2] with [real, imag] in last dim
+    uint df_idx = (row * N + k) * 2;
+    half d_real = d_f[df_idx];
+    half d_imag = d_f[df_idx + 1];
+
+    half x_val = x[x_offset + k * L];
+
+    sum.real += d_real * x_val;
+    sum.imag += d_imag * x_val;
+}
+
+// Write to acc buffer as [real, imag]
+uint out_idx = (batch_offset * N * N + row * N + col) * 2;
+acc[out_idx] = sum.real;
+acc[out_idx + 1] = sum.imag;
+"""
+
+# Phase 2: Element-wise complex multiply with twiddles
+_SRC_CMUL = r"""
+// params: [B, H, N, L]
+uint B = params[0];
+uint H = params[1];
+uint N = params[2];
+uint L = params[3];
+
+uint tid = thread_position_in_grid.x;
+uint total = B * H * N * L;
+
+if (tid >= total) return;
+
+uint b = tid / (H * N * L);
+uint rem = tid % (H * N * L);
+uint h = rem / (N * L);
+uint rem2 = rem % (N * L);
+uint n_idx = rem2 / L;
+uint l_idx = rem2 % L;
+
+// Read from acc (matmul result) - stored as [real, imag]
+uint acc_idx = ((b * H + h) * N * N + n_idx * N + (l_idx % N)) * 2;
+half a_real = acc[acc_idx];
+half a_imag = acc[acc_idx + 1];
+
+// Read twiddle - stored as [H, N, L, 2]
+uint tw_idx = (h * N * L + n_idx * L + l_idx) * 2;
+half t_real = twiddles[tw_idx];
+half t_imag = twiddles[tw_idx + 1];
+
+// Complex multiply: (a+bi)(c+di) = (ac-bd) + (ad+bc)i
+half real_part = a_real * t_real - a_imag * t_imag;
+half imag_part = a_real * t_imag + a_imag * t_real;
+
+// Write as [real, imag]
+uint out_idx = tid * 2;
+out[out_idx] = real_part;
+out[out_idx + 1] = imag_part;
+"""
+
+
+class ButterflyForwardFP16(nn.Module):
+    """
+    Butterfly FFT forward pass with float16 precision (matching CUDA).
+
+    Compiles Metal kernels once at initialization and reuses them.
+
+    Complex values are represented as [..., 2] arrays where last dimension is [real, imag].
+    """
+    def __init__(self, N=64):
+        super().__init__()
+        self.N = N
+
+        # Compile kernels once - stored as instance variables
+        self.kernel_matmul = mx.fast.metal_kernel(
+            name="butterfly_matmul_fp16",
+            input_names=["params", "d_f", "x"],
+            output_names=["acc"],
+            header=_HEADER,
+            source=_SRC_MATMUL
+        )
+
+        self.kernel_cmul = mx.fast.metal_kernel(
+            name="butterfly_cmul_fp16",
+            input_names=["params", "acc", "twiddles"],
+            output_names=["out"],
+            header=_HEADER,
+            source=_SRC_CMUL
+        )
+
+    def __call__(self, x, d_f, twiddles, x_gate=None):
+        """
+        Butterfly FFT forward pass using stream-chained float16 kernels.
+
+        Args:
+            x: Input tensor [B, H, N, L] (real values, float16)
+            d_f: Diagonal factors [N, N, 2] (complex as [real, imag], float16)
+            twiddles: Twiddle factors [H, N, L, 2] (complex as [real, imag], float16)
+            x_gate: Optional gating tensor [B, H, N, L] (real, float16)
+
+        Returns:
+            out: [B, H, N, L, 2] (complex as [real, imag], float16)
+        """
+        # Apply gating if needed
+        if x_gate is not None:
+            x = mx.multiply(x, x_gate)
+
+        # Use MLX scalars
+        B = mx.array(x.shape[0], dtype=mx.uint32)
+        H = mx.array(x.shape[1], dtype=mx.uint32)
+        N_mx = mx.array(self.N, dtype=mx.uint32)
+        L = mx.array(x.shape[3], dtype=mx.uint32)
+
+        one = mx.array(1, dtype=mx.uint32)
+        tpg = mx.array(256, dtype=mx.uint32)
+
+        # Allocate intermediate buffer for matmul result (complex = 2 values per element)
+        acc_size = mx.multiply(mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), N_mx), mx.array(2, dtype=mx.uint32))
+
+        # Phase 1: Matrix multiply d_f * x
+        params_mm = mx.stack([B, H, N_mx, L, mx.array(0, dtype=mx.uint32)])
+
+        total_mm = mx.multiply(mx.multiply(B, H), mx.multiply(N_mx, N_mx))
+        grid_mm = (mx.divide(mx.add(total_mm, mx.subtract(tpg, one)), tpg), one, one)
+        tg_mm = (tpg, one, one)
+
+        acc, = self.kernel_matmul(
+            inputs=[params_mm, d_f.reshape(-1), x.reshape(-1)],
+            output_shapes=[(acc_size,)],
+            output_dtypes=[mx.float16],
+            grid=grid_mm,
+            threadgroup=tg_mm
+        )
+
+        # Phase 2: Element-wise complex multiply with twiddles
+        params_cm = mx.stack([B, H, N_mx, L])
+
+        out_size = mx.multiply(mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), L), mx.array(2, dtype=mx.uint32))
+        total_cm = mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), L)
+        grid_cm = (mx.divide(mx.add(total_cm, mx.subtract(tpg, one)), tpg), one, one)
+        tg_cm = (tpg, one, one)
+
+        out, = self.kernel_cmul(
+            inputs=[params_cm, acc, twiddles.reshape(-1)],
+            output_shapes=[(out_size,)],
+            output_dtypes=[mx.float16],
+            grid=grid_cm,
+            threadgroup=tg_cm
+        )
+
+        # Reshape needs Python ints
+        B_int = int(B.item())
+        H_int = int(H.item())
+        N_int = int(N_mx.item())
+        L_int = int(L.item())
+
+        out = out.reshape(B_int, H_int, N_int, L_int, 2)
+
+        return out
+
+
+# Singleton instances
+_BUTTERFLY_FP16_64 = None
+_BUTTERFLY_FP16_32 = None
+
+
+def butterfly_forward_fp16(x, d_f, twiddles, x_gate=None, N=64):
+    """
+    Butterfly FFT forward pass with float16 precision (function API).
+
+    Matches CUDA precision exactly:
+    - Real values: float16
+    - Complex values: complex_half_t (2 x float16)
+
+    Args:
+        x: Input tensor [B, H, N, L] (real values, float16)
+        d_f: Diagonal factors [N, N, 2] (complex [real, imag], float16)
+        twiddles: Twiddle factors [H, N, L, 2] (complex [real, imag], float16)
+        x_gate: Optional gating tensor [B, H, N, L] (real, float16)
+        N: Matrix size (32 or 64)
+
+    Returns:
+        out: [B, H, N, L, 2] (complex [real, imag], float16)
+    """
+    global _BUTTERFLY_FP16_64, _BUTTERFLY_FP16_32
+
+    if N == 64:
+        if _BUTTERFLY_FP16_64 is None:
+            _BUTTERFLY_FP16_64 = ButterflyForwardFP16(N=64)
+        return _BUTTERFLY_FP16_64(x, d_f, twiddles, x_gate=x_gate)
+    elif N == 32:
+        if _BUTTERFLY_FP16_32 is None:
+            _BUTTERFLY_FP16_32 = ButterflyForwardFP16(N=32)
+        return _BUTTERFLY_FP16_32(x, d_f, twiddles, x_gate=x_gate)
+    else:
+        module = ButterflyForwardFP16(N=N)
+        return module(x, d_f, twiddles, x_gate=x_gate)
