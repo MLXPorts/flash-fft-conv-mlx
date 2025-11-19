@@ -72,46 +72,40 @@ acc[acc_idx + 1] = imag_part;
 
 # Phase 2: Matrix multiply d_f @ acc, extract real part
 _SRC_MATMUL_REAL = r"""
-// params: [B, H, N, L, t_step, has_gate]
+// params: [B, H, N, L, has_gate]
 uint B = params[0];
 uint H = params[1];
 uint N = params[2];
 uint L = params[3];
-uint t_step = params[4];
-uint has_gate = params[5];
+uint has_gate = params[4];
 
 uint tid = thread_position_in_grid.x;
-uint batch_offset = tid / (N * N);
-uint local_idx = tid % (N * N);
-uint row = local_idx / N;
-uint col = local_idx % N;
+uint total = B * H * N * L;
 
-if (batch_offset >= B * H) return;
+if (tid >= total) return;
 
-uint b = batch_offset / H;
-uint h = batch_offset % H;
+uint l_idx = tid % L;
+uint tmp = tid / L;
+uint n_idx = tmp % N;
+uint tmp2 = tmp / N;
+uint h = tmp2 % H;
+uint b = tmp2 / H;
 
-// Accumulate real part: sum_k(d_f[row,k] * acc[k,col])
-// Real part: (a+bi)(c+di) = (ac-bd)
 bfloat sum = 0.0bf;
 
 for (uint k = 0; k < N; k++) {
-    // d_f is complex [N, N, 2] stored as [real, imag]
-    uint df_idx = (row * N + k) * 2;
+    uint df_idx = (n_idx * N + k) * 2;
     bfloat dfr = d_f[df_idx];
     bfloat dfi = d_f[df_idx + 1];
 
-    // acc is complex [B, H, N, L, 2] stored as [real, imag]
-    uint acc_idx = ((b * H + h) * N * L + k * L + col) * 2;
+    uint acc_idx = (((b * H + h) * N + k) * L + l_idx) * 2;
     bfloat accr = acc[acc_idx];
     bfloat acci = acc[acc_idx + 1];
 
-    // Real part: ac - bd
     sum += dfr * accr - dfi * acci;
 }
 
-// Write output (real part only)
-uint out_idx = (b * H + h) * N * L + row * L + col;
+uint out_idx = (((b * H + h) * N) + n_idx) * L + l_idx;
 
 if (has_gate) {
     sum *= out_gate[out_idx];
@@ -201,9 +195,9 @@ class ButterflyIfftForwardBF16Metal(nn.Module):
         else:
             out_gate_data = out_gate.reshape(-1)
 
-        params_mm = mx.stack([B, H, N_mx, L, mx.array(0, dtype=mx.uint32), has_gate])
+        params_mm = mx.stack([B, H, N_mx, L, has_gate])
 
-        total_mm = mx.multiply(mx.multiply(B, H), mx.multiply(N_mx, N_mx))
+        total_mm = total_cm
         grid_mm = (mx.divide(mx.add(total_mm, mx.subtract(tpg, one)), tpg), one, one)
         tg_mm = (tpg, one, one)
 

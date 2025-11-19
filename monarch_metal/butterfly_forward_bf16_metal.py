@@ -35,44 +35,40 @@ struct complex_bfloat_t {
 
 # Phase 1: Complex matrix multiply (d_f * x)
 _SRC_MATMUL = r"""
-// params: [B, H, N, L, t_step]
+// params: [B, H, N, L]
 uint B = params[0];
 uint H = params[1];
 uint N = params[2];
 uint L = params[3];
-uint t_step = params[4];
 
 uint tid = thread_position_in_grid.x;
-uint batch_offset = tid / (N * N);
-uint local_idx = tid % (N * N);
-uint row = local_idx / N;
-uint col = local_idx % N;
+uint total = B * H * N * L;
 
-if (batch_offset >= B * H) return;
+if (tid >= total) return;
 
-uint b = batch_offset / H;
-uint h = batch_offset % H;
+uint l_idx = tid % L;
+uint tmp = tid / L;
+uint row = tmp % N;
+uint tmp2 = tmp / N;
+uint h = tmp2 % H;
+uint b = tmp2 / H;
 
-// Input offset for this time step
-uint x_offset = (b * H * N * L) + (h * N * L) + (t_step * N) + col;
-
-// Accumulate: sum_k(d_f[row,k] * x[k,col])
 complex_bfloat_t sum = complex_bfloat_t(0.0bf, 0.0bf);
 
 for (uint k = 0; k < N; k++) {
-    // d_f is stored as [N*N, 2] with [real, imag] in last dim
     uint df_idx = (row * N + k) * 2;
     bfloat d_real = d_f[df_idx];
     bfloat d_imag = d_f[df_idx + 1];
 
-    bfloat x_val = x[x_offset + k * L];
+    uint x_idx = (((b * H + h) * N + k) * L + l_idx);
+    bfloat x_val = x[x_idx];
 
     sum.real += d_real * x_val;
     sum.imag += d_imag * x_val;
 }
 
 // Write to acc buffer as [real, imag]
-uint out_idx = (batch_offset * N * N + row * N + col) * 2;
+uint out_idx = (((b * H + h) * N + row) * L + l_idx) * 2;
 acc[out_idx] = sum.real;
 acc[out_idx + 1] = sum.imag;
 """
@@ -98,7 +94,7 @@ uint n_idx = rem2 / L;
 uint l_idx = rem2 % L;
 
 // Read from acc (matmul result) - stored as [real, imag]
-uint acc_idx = ((b * H + h) * N * N + n_idx * N + (l_idx % N)) * 2;
+uint acc_idx = (((b * H + h) * N + n_idx) * L + l_idx) * 2;
 bfloat a_real = acc[acc_idx];
 bfloat a_imag = acc[acc_idx + 1];
 
@@ -173,13 +169,11 @@ class ButterflyForwardBF16Metal(nn.Module):
         one = mx.array(1, dtype=mx.uint32)
         tpg = mx.array(256, dtype=mx.uint32)
 
-        # Allocate intermediate buffer for matmul result (complex = 2 values per element)
-        acc_size = mx.multiply(mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), N_mx), mx.array(2, dtype=mx.uint32))
-
         # Phase 1: Matrix multiply d_f * x
-        params_mm = mx.stack([B, H, N_mx, L, mx.array(0, dtype=mx.uint32)])
+        total_mm = mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), L)
+        acc_size = mx.multiply(total_mm, mx.array(2, dtype=mx.uint32))
 
-        total_mm = mx.multiply(mx.multiply(B, H), mx.multiply(N_mx, N_mx))
+        params_mm = mx.stack([B, H, N_mx, L])
         grid_mm = (mx.divide(mx.add(total_mm, mx.subtract(tpg, one)), tpg), one, one)
         tg_mm = (tpg, one, one)
 
