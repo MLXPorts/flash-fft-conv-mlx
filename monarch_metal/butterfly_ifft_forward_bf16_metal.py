@@ -32,31 +32,34 @@ struct complex_bfloat_t {
 
 # Phase 1: Complex multiply x * twiddles
 _SRC_CMUL = r"""
-// params: [B, H, N, L]
+// params: [B, H, N, L_band, L_total, l_start]
 uint B = params[0];
 uint H = params[1];
 uint N = params[2];
-uint L = params[3];
+uint L_band = params[3];
+uint L_total = params[4];
+uint l_start = params[5];
 
 uint tid = thread_position_in_grid.x;
-uint total = B * H * N * L;
+uint total = B * H * N * L_band;
 
 if (tid >= total) return;
 
-uint b = tid / (H * N * L);
-uint rem = tid % (H * N * L);
-uint h = rem / (N * L);
-uint rem2 = rem % (N * L);
-uint n_idx = rem2 / L;
-uint l_idx = rem2 % L;
+uint local_l = tid % L_band;
+uint global_l = local_l + l_start;
+uint tmp = tid / L_band;
+uint n_idx = tmp % N;
+uint tmp2 = tmp / N;
+uint h = tmp2 % H;
+uint b = tmp2 / H;
 
-// Read x real/imag - stored as [B, H, N, L, 2]
-uint x_idx = tid * 2;
+// Read x real/imag - stored as [B, H, N, L_total, 2]
+uint x_idx = (((b * H + h) * N + n_idx) * L_total + global_l) * 2;
 bfloat xr = x[x_idx];
 bfloat xi = x[x_idx + 1];
 
-// Read twiddle real/imag - stored as [H, N, L, 2]
-uint tw_idx = (h * N * L + n_idx * L + l_idx) * 2;
+// Read twiddle real/imag - stored as [H, N, L_total, 2]
+uint tw_idx = (h * N * L_total + n_idx * L_total + global_l) * 2;
 bfloat tr = twiddles[tw_idx];
 bfloat ti = twiddles[tw_idx + 1];
 
@@ -64,7 +67,7 @@ bfloat ti = twiddles[tw_idx + 1];
 bfloat real_part = xr * tr - xi * ti;
 bfloat imag_part = xr * ti + xi * tr;
 
-// Write to acc - stored as [B, H, N, L, 2]
+// Write to acc - stored as [B, H, N, L_band, 2]
 uint acc_idx = tid * 2;
 acc[acc_idx] = real_part;
 acc[acc_idx + 1] = imag_part;
@@ -72,20 +75,23 @@ acc[acc_idx + 1] = imag_part;
 
 # Phase 2: Matrix multiply d_f @ acc, extract real part
 _SRC_MATMUL_REAL = r"""
-// params: [B, H, N, L, has_gate]
+// params: [B, H, N, L_band, L_total, l_start, has_gate]
 uint B = params[0];
 uint H = params[1];
 uint N = params[2];
-uint L = params[3];
-uint has_gate = params[4];
+uint L_band = params[3];
+uint L_total = params[4];
+uint l_start = params[5];
+uint has_gate = params[6];
 
 uint tid = thread_position_in_grid.x;
-uint total = B * H * N * L;
+uint total = B * H * N * L_band;
 
 if (tid >= total) return;
 
-uint l_idx = tid % L;
-uint tmp = tid / L;
+uint local_l = tid % L_band;
+uint global_l = local_l + l_start;
+uint tmp = tid / L_band;
 uint n_idx = tmp % N;
 uint tmp2 = tmp / N;
 uint h = tmp2 % H;
@@ -98,19 +104,20 @@ for (uint k = 0; k < N; k++) {
     bfloat dfr = d_f[df_idx];
     bfloat dfi = d_f[df_idx + 1];
 
-    uint acc_idx = (((b * H + h) * N + k) * L + l_idx) * 2;
+    uint acc_idx = (((b * H + h) * N + k) * L_total + global_l) * 2;
     bfloat accr = acc[acc_idx];
     bfloat acci = acc[acc_idx + 1];
 
     sum += dfr * accr - dfi * acci;
 }
 
-uint out_idx = (((b * H + h) * N) + n_idx) * L + l_idx;
+uint gate_idx = (((b * H + h) * N) + n_idx) * L_total + global_l;
 
 if (has_gate) {
-    sum *= out_gate[out_idx];
+    sum *= out_gate[gate_idx];
 }
 
+uint out_idx = tid;
 out[out_idx] = sum;
 """
 
@@ -124,7 +131,7 @@ class ButterflyIfftForwardBF16Metal(nn.Module):
     Complex values are represented as [..., 2] arrays where last dimension is [real, imag].
     Returns real part only.
     """
-    def __init__(self, N=64):
+    def __init__(self, N=64, band_size=64, num_streams=4):
         super().__init__()
         self.N = N
 
@@ -145,6 +152,16 @@ class ButterflyIfftForwardBF16Metal(nn.Module):
             source=_SRC_MATMUL_REAL
         )
 
+        self.band_size = max(1, band_size)
+        self.num_streams = max(1, num_streams)
+        self.streams = [mx.new_stream(mx.default_device()) for _ in range(self.num_streams)]
+
+    def _make_band_ranges(self, L):
+        if L <= 0:
+            return [(0, 0)]
+        band = min(self.band_size, L)
+        return [(start, min(L, start + band)) for start in range(0, L, band)]
+
     def __call__(self, x, d_f, twiddles, out_gate=None):
         """
         Butterfly IFFT forward pass using stream-chained bfloat16 kernels.
@@ -164,61 +181,76 @@ class ButterflyIfftForwardBF16Metal(nn.Module):
         B = mx.array(x.shape[0], dtype=mx.uint32)
         H = mx.array(x.shape[1], dtype=mx.uint32)
         N_mx = mx.array(self.N, dtype=mx.uint32)
-        L = mx.array(x.shape[3], dtype=mx.uint32)
+        L_mx = mx.array(x.shape[3], dtype=mx.uint32)
 
         one = mx.array(1, dtype=mx.uint32)
         tpg = mx.array(256, dtype=mx.uint32)
+        two = mx.array(2, dtype=mx.uint32)
 
-        # Phase 1: Complex multiply x * twiddles
-        params_cm = mx.stack([B, H, N_mx, L])
+        B_int = int(B.item())
+        H_int = int(H.item())
+        N_int = int(N_mx.item())
+        L_int = x.shape[3]
 
-        total_cm = mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), L)
-        acc_size = mx.multiply(total_cm, mx.array(2, dtype=mx.uint32))  # complex = 2 values
-
-        grid_cm = (mx.divide(mx.add(total_cm, mx.subtract(tpg, one)), tpg), one, one)
-        tg_cm = (tpg, one, one)
-
-        acc, = self.kernel_cmul(
-            inputs=[params_cm, x.reshape(-1), twiddles.reshape(-1)],
-            output_shapes=[(acc_size,)],
-            output_dtypes=[mx.bfloat16],
-            grid=grid_cm,
-            threadgroup=tg_cm
-        )
-
-        # Phase 2: Matrix multiply d_f @ acc (extract real part)
         has_gate = mx.array(1 if out_gate is not None else 0, dtype=mx.uint32)
-
-        # Create dummy out_gate if None
         if out_gate is None:
             out_gate_data = mx.ones((1,), dtype=mx.bfloat16)
         else:
             out_gate_data = out_gate.reshape(-1)
 
-        params_mm = mx.stack([B, H, N_mx, L, has_gate])
+        flat_x = x.reshape(-1)
+        flat_twiddles = twiddles.reshape(-1)
+        flat_d_f = d_f.reshape(-1)
 
-        total_mm = total_cm
-        grid_mm = (mx.divide(mx.add(total_mm, mx.subtract(tpg, one)), tpg), one, one)
-        tg_mm = (tpg, one, one)
+        bands = self._make_band_ranges(L_int)
+        band_outs = []
 
-        out_size = total_cm  # Real output only
+        for idx, (start, end) in enumerate(bands):
+            if start >= end:
+                continue
 
-        out, = self.kernel_matmul(
-            inputs=[params_mm, d_f.reshape(-1), acc, out_gate_data],
-            output_shapes=[(out_size,)],
-            output_dtypes=[mx.bfloat16],
-            grid=grid_mm,
-            threadgroup=tg_mm
-        )
+            band_len = end - start
+            stream = self.streams[idx % self.num_streams]
 
-        # Reshape output
-        B_int = int(B.item())
-        H_int = int(H.item())
-        N_int = int(N_mx.item())
-        L_int = int(L.item())
+            with mx.stream(stream):
+                band_len_mx = mx.array(band_len, dtype=mx.uint32)
+                l_start_mx = mx.array(start, dtype=mx.uint32)
+                total_band = mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), band_len_mx)
+                acc_size = mx.multiply(total_band, two)
 
-        out = out.reshape(B_int, H_int, N_int, L_int)
+                params_cm = mx.stack([B, H, N_mx, band_len_mx, L_mx, l_start_mx])
+                grid_cm = (mx.divide(mx.add(total_band, mx.subtract(tpg, one)), tpg), one, one)
+                tg_cm = (tpg, one, one)
 
+                acc_band, = self.kernel_cmul(
+                    inputs=[params_cm, flat_x, flat_twiddles],
+                    output_shapes=[(acc_size,)],
+                    output_dtypes=[mx.bfloat16],
+                    grid=grid_cm,
+                    threadgroup=tg_cm
+                )
+
+                params_mm = mx.stack([B, H, N_mx, band_len_mx, L_mx, l_start_mx, has_gate])
+                total_mm = total_band
+                grid_mm = (mx.divide(mx.add(total_mm, mx.subtract(tpg, one)), tpg), one, one)
+                tg_mm = (tpg, one, one)
+
+                out_band, = self.kernel_matmul(
+                    inputs=[params_mm, flat_d_f, acc_band, out_gate_data],
+                    output_shapes=[(total_mm,)],
+                    output_dtypes=[mx.bfloat16],
+                    grid=grid_mm,
+                    threadgroup=tg_mm
+                )
+
+            band_outs.append(out_band.reshape(B_int, H_int, N_int, band_len))
+
+        if not band_outs:
+            return mx.zeros((B_int, H_int, N_int, L_int), dtype=mx.bfloat16)
+
+        mx.synchronize()
+
+        out = mx.concatenate(band_outs, axis=3)
         return out
 
 

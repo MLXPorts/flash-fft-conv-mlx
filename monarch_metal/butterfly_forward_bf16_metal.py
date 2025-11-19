@@ -35,19 +35,22 @@ struct complex_bfloat_t {
 
 # Phase 1: Complex matrix multiply (d_f * x)
 _SRC_MATMUL = r"""
-// params: [B, H, N, L]
+// params: [B, H, N, L_band, L_total, l_start]
 uint B = params[0];
 uint H = params[1];
 uint N = params[2];
-uint L = params[3];
+uint L_band = params[3];
+uint L_total = params[4];
+uint l_start = params[5];
 
 uint tid = thread_position_in_grid.x;
-uint total = B * H * N * L;
+uint total = B * H * N * L_band;
 
 if (tid >= total) return;
 
-uint l_idx = tid % L;
-uint tmp = tid / L;
+uint l_idx = tid % L_band;
+uint global_l = l_idx + l_start;
+uint tmp = tid / L_band;
 uint row = tmp % N;
 uint tmp2 = tmp / N;
 uint h = tmp2 % H;
@@ -60,7 +63,7 @@ for (uint k = 0; k < N; k++) {
     bfloat d_real = d_f[df_idx];
     bfloat d_imag = d_f[df_idx + 1];
 
-    uint x_idx = (((b * H + h) * N + k) * L + l_idx);
+    uint x_idx = (((b * H + h) * N + k) * L_total + global_l);
     bfloat x_val = x[x_idx];
 
     sum.real += d_real * x_val;
@@ -68,38 +71,41 @@ for (uint k = 0; k < N; k++) {
 }
 
 // Write to acc buffer as [real, imag]
-uint out_idx = (((b * H + h) * N + row) * L + l_idx) * 2;
+uint out_idx = (((b * H + h) * N + row) * L_total + global_l) * 2;
 acc[out_idx] = sum.real;
 acc[out_idx + 1] = sum.imag;
 """
 
 # Phase 2: Element-wise complex multiply with twiddles
 _SRC_CMUL = r"""
-// params: [B, H, N, L]
+// params: [B, H, N, L_band, L_total, l_start]
 uint B = params[0];
 uint H = params[1];
 uint N = params[2];
-uint L = params[3];
+uint L_band = params[3];
+uint L_total = params[4];
+uint l_start = params[5];
 
 uint tid = thread_position_in_grid.x;
-uint total = B * H * N * L;
+uint total = B * H * N * L_band;
 
 if (tid >= total) return;
 
-uint b = tid / (H * N * L);
-uint rem = tid % (H * N * L);
-uint h = rem / (N * L);
-uint rem2 = rem % (N * L);
-uint n_idx = rem2 / L;
-uint l_idx = rem2 % L;
+uint local_l = tid % L_band;
+uint global_l = local_l + l_start;
+uint tmp = tid / L_band;
+uint n_idx = tmp % N;
+uint tmp2 = tmp / N;
+uint h = tmp2 % H;
+uint b = tmp2 / H;
 
 // Read from acc (matmul result) - stored as [real, imag]
-uint acc_idx = (((b * H + h) * N + n_idx) * L + l_idx) * 2;
+uint acc_idx = (((b * H + h) * N + n_idx) * L_total + global_l) * 2;
 bfloat a_real = acc[acc_idx];
 bfloat a_imag = acc[acc_idx + 1];
 
-// Read twiddle - stored as [H, N, L, 2]
-uint tw_idx = (h * N * L + n_idx * L + l_idx) * 2;
+// Read twiddle - stored as [H, N, L_total, 2]
+uint tw_idx = (h * N * L_total + n_idx * L_total + global_l) * 2;
 bfloat t_real = twiddles[tw_idx];
 bfloat t_imag = twiddles[tw_idx + 1];
 
@@ -122,7 +128,7 @@ class ButterflyForwardBF16Metal(nn.Module):
 
     Complex values are represented as [..., 2] arrays where last dimension is [real, imag].
     """
-    def __init__(self, N=64):
+    def __init__(self, N=64, band_size=64, num_streams=4):
         super().__init__()
         self.N = N
 
@@ -142,6 +148,16 @@ class ButterflyForwardBF16Metal(nn.Module):
             header=_HEADER,
             source=_SRC_CMUL
         )
+
+        self.band_size = max(1, band_size)
+        self.num_streams = max(1, num_streams)
+        self.streams = [mx.new_stream(mx.default_device()) for _ in range(self.num_streams)]
+
+    def _make_band_ranges(self, L):
+        if L <= 0:
+            return [(0, 0)]
+        band = min(self.band_size, L)
+        return [(start, min(L, start + band)) for start in range(0, L, band)]
 
     def __call__(self, x, d_f, twiddles, x_gate=None):
         """
@@ -164,51 +180,70 @@ class ButterflyForwardBF16Metal(nn.Module):
         B = mx.array(x.shape[0], dtype=mx.uint32)
         H = mx.array(x.shape[1], dtype=mx.uint32)
         N_mx = mx.array(self.N, dtype=mx.uint32)
-        L = mx.array(x.shape[3], dtype=mx.uint32)
+        L_mx = mx.array(x.shape[3], dtype=mx.uint32)
 
         one = mx.array(1, dtype=mx.uint32)
         tpg = mx.array(256, dtype=mx.uint32)
+        two = mx.array(2, dtype=mx.uint32)
 
-        # Phase 1: Matrix multiply d_f * x
-        total_mm = mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), L)
-        acc_size = mx.multiply(total_mm, mx.array(2, dtype=mx.uint32))
-
-        params_mm = mx.stack([B, H, N_mx, L])
-        grid_mm = (mx.divide(mx.add(total_mm, mx.subtract(tpg, one)), tpg), one, one)
-        tg_mm = (tpg, one, one)
-
-        acc, = self.kernel_matmul(
-            inputs=[params_mm, d_f.reshape(-1), x.reshape(-1)],
-            output_shapes=[(acc_size,)],
-            output_dtypes=[mx.bfloat16],
-            grid=grid_mm,
-            threadgroup=tg_mm
-        )
-
-        # Phase 2: Element-wise complex multiply with twiddles
-        params_cm = mx.stack([B, H, N_mx, L])
-
-        out_size = mx.multiply(mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), L), mx.array(2, dtype=mx.uint32))
-        total_cm = mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), L)
-        grid_cm = (mx.divide(mx.add(total_cm, mx.subtract(tpg, one)), tpg), one, one)
-        tg_cm = (tpg, one, one)
-
-        out, = self.kernel_cmul(
-            inputs=[params_cm, acc, twiddles.reshape(-1)],
-            output_shapes=[(out_size,)],
-            output_dtypes=[mx.bfloat16],
-            grid=grid_cm,
-            threadgroup=tg_cm
-        )
-
-        # Reshape needs Python ints
         B_int = int(B.item())
         H_int = int(H.item())
         N_int = int(N_mx.item())
-        L_int = int(L.item())
+        L_int = x.shape[3]
 
-        out = out.reshape(B_int, H_int, N_int, L_int, 2)
+        flat_x = x.reshape(-1)
+        flat_d_f = d_f.reshape(-1)
+        flat_twiddles = twiddles.reshape(-1)
 
+        bands = self._make_band_ranges(L_int)
+        band_outs = []
+
+        for idx, (start, end) in enumerate(bands):
+            if start >= end:
+                continue
+
+            band_len = end - start
+            stream = self.streams[idx % self.num_streams]
+
+            with mx.stream(stream):
+                band_len_mx = mx.array(band_len, dtype=mx.uint32)
+                l_start_mx = mx.array(start, dtype=mx.uint32)
+                total_band = mx.multiply(mx.multiply(mx.multiply(B, H), N_mx), band_len_mx)
+                acc_size = mx.multiply(total_band, two)
+
+                params_mm = mx.stack([B, H, N_mx, band_len_mx, L_mx, l_start_mx])
+                grid_mm = (mx.divide(mx.add(total_band, mx.subtract(tpg, one)), tpg), one, one)
+                tg_mm = (tpg, one, one)
+
+                acc_band, = self.kernel_matmul(
+                    inputs=[params_mm, flat_d_f, flat_x],
+                    output_shapes=[(acc_size,)],
+                    output_dtypes=[mx.bfloat16],
+                    grid=grid_mm,
+                    threadgroup=tg_mm
+                )
+
+                params_cm = mx.stack([B, H, N_mx, band_len_mx, L_mx, l_start_mx])
+                total_cm = total_band
+                grid_cm = (mx.divide(mx.add(total_cm, mx.subtract(tpg, one)), tpg), one, one)
+                tg_cm = (tpg, one, one)
+
+                out_band, = self.kernel_cmul(
+                    inputs=[params_cm, acc_band, flat_twiddles],
+                    output_shapes=[(mx.multiply(total_cm, two),)],
+                    output_dtypes=[mx.bfloat16],
+                    grid=grid_cm,
+                    threadgroup=tg_cm
+                )
+
+            band_outs.append(out_band.reshape(B_int, H_int, N_int, band_len, 2))
+
+        if not band_outs:
+            return mx.zeros((B_int, H_int, N_int, L_int, 2), dtype=mx.bfloat16)
+
+        mx.synchronize()
+
+        out = mx.concatenate(band_outs, axis=3)
         return out
 
 
