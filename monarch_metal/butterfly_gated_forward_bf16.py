@@ -6,7 +6,7 @@ Uses Metal bfloat type for precision.
 """
 
 import mlx.core as mx
-from .butterfly_forward_bf16_metal import ButterflyForwardBF16Metal
+from .butterfly_forward_bf16 import ButterflyForwardBF16Metal
 
 
 class ButterflyGatedForwardBF16Metal(ButterflyForwardBF16Metal):

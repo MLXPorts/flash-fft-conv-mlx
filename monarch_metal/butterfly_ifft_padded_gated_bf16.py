@@ -6,7 +6,7 @@ Matches CUDA precision exactly using bfloat16.
 """
 
 import mlx.core as mx
-from .butterfly_ifft_padded_bf16_metal import ButterflyIfftPaddedForwardBF16Metal
+from .butterfly_ifft_padded_bf16 import ButterflyIfftPaddedForwardBF16Metal
 
 
 class ButterflyIfftPaddedGatedForwardBF16Metal(ButterflyIfftPaddedForwardBF16Metal):
